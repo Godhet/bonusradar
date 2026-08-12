@@ -36,9 +36,29 @@ The widget has two states. **Blue** (with a "shop via EuroBonus portal" link)
 means you're on a partner site but not in a tracked session. **Green**
 ("EuroBonus tracking active!") means you arrived via the portal and points
 will actually track — detected from the affiliate params SAS leaves on the
-landing URL (`utm_campaign` naming the flysas portal, or a network click-id
-like `tduid`/`awc`/`at_gd` alongside an affiliate `utm_medium`), with
-`document.referrer` as a supplementary hint.
+landing URL (`utm_campaign` naming the flysas portal, a network click-id like
+`tduid`/`awc`/`at_gd` alongside an affiliate `utm_medium`, or SAS's Amazon
+Associates tag `tag=sasonlinesh…`), with `document.referrer` as a
+supplementary hint.
+
+### Partners not in the API (Amazon)
+
+Some shops SAS partners with don't appear in the LoyaltyKey API at all —
+Amazon is the notable one, because SAS runs it through **Amazon Associates**
+(you land on `amazon.se/?tag=sasonlinesh…`) rather than the affiliate networks
+the API catalogs. There's no shop id, points rate, or API detail for these.
+
+To still flag them, a tiny hardcoded list (`EXTRA_PARTNERS` in
+[`lib/match.js`](lib/match.js)) maps the domain to the shop's page on the SAS
+portal, which is used as the "shop via portal" link. This link is public and
+the same for everyone — the per-member tracking happens when *you* click
+through while signed into *your* EuroBonus account, exactly like any other
+shop. No points figure is shown for these (the API gives none, and a
+hardcoded rate would silently go stale).
+
+Currently this covers `amazon.se`. To add more Amazon marketplaces or other
+merchant-direct partners, add an entry with that shop's SAS portal URL. If SAS
+ever adds Amazon to the API proper, the hardcoded entry can just be removed.
 
 ## Load it in Firefox
 
