@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bonusradar
 // @namespace    https://github.com/Godhet/bonusradar
-// @version      0.4.1
+// @version      0.4.2
 // @description  Flags SAS EuroBonus partner shops in Sweden, Norway and Denmark as you browse, with a link to shop via the portal so you actually earn points.
 // @author       Marcus Palmqvist
 // @match        http://*/*
@@ -122,6 +122,40 @@
       if (hit) return { id: hit.id, domain: c, country: hit.country };
     }
     return null;
+  }
+
+  // Shops SAS runs OUTSIDE LoyaltyKey's API (Amazon, via Amazon Associates) —
+  // never in the fetched index, so hardcoded here. `url` is the portal shop
+  // page (the tracked entry point); no points, the API gives us none.
+  const EXTRA_PARTNERS = {
+    "amazon.se": {
+      name: "Amazon",
+      url: "https://onlineshopping.flysas.com/sv-SE/butiker/amazon/018ead91-a62a-71c0-b877-9faf0d120af4",
+    },
+  };
+
+  function matchExtraPartner(host) {
+    const h = normalizeHost(host);
+    if (!h) return null;
+    const candidates = [h];
+    const parts = h.split(".");
+    for (let i = 1; i < parts.length - 1; i++) {
+      candidates.push(parts.slice(i).join("."));
+    }
+    for (const c of candidates) {
+      if (EXTRA_PARTNERS[c]) return { domain: c, ...EXTRA_PARTNERS[c] };
+    }
+    return null;
+  }
+
+  // SAS's Amazon Associates tag (sasonlinesh…) proves you arrived via SAS.
+  function cameViaSasAmazonTag(search) {
+    try {
+      const tag = (new URLSearchParams(search || "").get("tag") || "").toLowerCase();
+      return tag.startsWith("sasonlinesh");
+    } catch {
+      return false;
+    }
   }
 
   function detectCountry() {
@@ -371,27 +405,34 @@
 
     const country = await getActiveCountry();
     const hit = matchPartner(location.hostname, location.pathname, index, country);
-    if (!hit) return;
+    // Fall back to the hardcoded partners SAS runs outside the API (Amazon).
+    const extra = hit ? null : matchExtraPartner(location.hostname);
+    if (!hit && !extra) return;
 
-    // Only trust what's verifiable on this exact page load: a referrer from
-    // the portal, or affiliate tracking params on the URL. No persistence
+    // Only trust what's verifiable on this exact page load: a referrer from the
+    // portal, affiliate tracking params, or SAS's Amazon tag. No persistence
     // across page loads — we have no way to confirm an affiliate cookie is
     // actually still set, so claiming "still tracked" later would be a guess.
-    const isTracked = cameFromPortal() || cameViaAffiliateLink();
+    const isTracked =
+      cameFromPortal() ||
+      cameViaAffiliateLink() ||
+      cameViaSasAmazonTag(location.search);
 
-    const detail = await getDetail(hit.id, hit.country);
+    // Enrichment (points + tracked URL) only exists for API shops; extra
+    // partners aren't in the API, so no detail and no points.
+    const detail = hit ? await getDetail(hit.id, hit.country) : null;
     const adblockActive = isTracked ? false : await ensureAdblockStatus();
 
-    const name = (detail && detail.name) || hit.domain;
+    const name = (detail && detail.name) || (extra && extra.name) || (hit && hit.domain);
     const points =
       detail && detail.points
         ? detail.commissionType === "fixed"
           ? `${detail.points} pts`
           : `${detail.points} pts / 100 kr`
         : "";
-    // Only accept an https clickthrough from the API; guards against a
-    // javascript:/data: URL ever reaching href.
-    const rawUrl = (detail && detail.url) || "";
+    // Only accept an https clickthrough (API for shops, hardcoded portal URL
+    // for extras); guards against a javascript:/data: URL ever reaching href.
+    const rawUrl = (detail && detail.url) || (extra && extra.url) || "";
     const href = /^https:\/\//i.test(rawUrl) ? rawUrl : PORTAL_HOME;
 
     const bgColor = isTracked ? "#136e2b" : "#2f6fed";

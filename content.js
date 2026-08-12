@@ -90,42 +90,51 @@ async function checkAndRender() {
 
   const country = await getActiveCountry();
   const hit = matchPartner(location.hostname, location.pathname, store.index, country);
-  if (!hit) return;
+  // Fall back to the hardcoded list of partners SAS runs outside the API
+  // (Amazon). null means this page is neither, so nothing to show.
+  const extra = hit ? null : matchExtraPartner(location.hostname);
+  if (!hit && !extra) return;
 
-  // Only trust what's verifiable on this exact page load: a referrer from
-  // the portal, or affiliate tracking params on the URL. No persistence
+  // Only trust what's verifiable on this exact page load: a referrer from the
+  // portal, affiliate tracking params, or SAS's Amazon tag. No persistence
   // across page loads — we have no way to confirm an affiliate cookie is
-  // actually still set, so claiming "still tracked" later would be a guess,
-  // not a fact.
-  const isTracked = cameFromPortal() || cameViaAffiliateLink();
+  // actually still set, so claiming "still tracked" later would be a guess.
+  const isTracked =
+    cameFromPortal() ||
+    cameViaAffiliateLink() ||
+    cameViaSasAmazonTag(location.search);
 
-  // Best-effort enrichment: points + the tracked clickthrough URL.
+  // Enrichment (points + tracked clickthrough URL) only exists for API shops.
+  // Extra partners aren't in the API, so they carry no detail and no points.
   let detail = null;
-  try {
-    detail = await browser.runtime.sendMessage({
-      type: "eb-detail",
-      id: hit.id,
-      country: hit.country,
-    });
-  } catch (_) {}
+  if (hit) {
+    try {
+      detail = await browser.runtime.sendMessage({
+        type: "eb-detail",
+        id: hit.id,
+        country: hit.country,
+      });
+    } catch (_) {}
+  }
 
-  // LOG: show both tracking signals so tracked-state can be debugged.
   console.log(
-    `[Bonusradar] tracking debug — host: ${host}, country: ${hit.country}, ` +
-      `referrer: "${document.referrer}", cameFromPortal: ${cameFromPortal()}, ` +
-      `cameViaAffiliateLink: ${cameViaAffiliateLink()}`
+    `[Bonusradar] tracking debug — host: ${host}, ` +
+      `partner: ${hit ? "api:" + hit.country : "extra"}, referrer: "${document.referrer}", ` +
+      `cameFromPortal: ${cameFromPortal()}, cameViaAffiliateLink: ${cameViaAffiliateLink()}, ` +
+      `cameViaSasAmazonTag: ${cameViaSasAmazonTag(location.search)}`
   );
 
-  const name = (detail && detail.name) || hit.domain;
+  const name = (detail && detail.name) || (extra && extra.name) || (hit && hit.domain);
   const points =
     detail && detail.points
       ? detail.commissionType === "fixed"
         ? `${detail.points} pts`
         : `${detail.points} pts / 100 kr`
       : "";
-  // Only accept an https clickthrough from the API; fall back to the portal
-  // home otherwise. Guards against a javascript:/data: URL ever reaching href.
-  const rawUrl = (detail && detail.url) || "";
+  // Only accept an https clickthrough (from the API for shops, or the hardcoded
+  // portal URL for extras); fall back to the portal home otherwise. Guards
+  // against a javascript:/data: URL ever reaching href.
+  const rawUrl = (detail && detail.url) || (extra && extra.url) || "";
   const href = /^https:\/\//i.test(rawUrl) ? rawUrl : PORTAL_HOME;
 
   // Appearance depends on whether we're in a tracked session.

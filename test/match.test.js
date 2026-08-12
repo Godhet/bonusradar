@@ -4,6 +4,8 @@ const {
   buildIndex,
   mergeIndices,
   matchPartner,
+  matchExtraPartner,
+  cameViaSasAmazonTag,
   normalizeHost,
   parseShopKey,
 } = require("../lib/match.js");
@@ -49,5 +51,18 @@ assert.strictEqual(matchPartner("adlibris.com", "/", index, "DK").id, "A-SE");
 
 // only listed in one country's catalog -> still matches regardless of active country
 assert.strictEqual(matchPartner("www.elkjop.no", "/", index, "SE").id, "ELK-NO");
+
+// extra partners (Amazon etc.) — matched by host, www/subdomain aware, not in the API index
+assert.strictEqual(matchPartner("www.amazon.se", "/", index), null); // not in API index
+assert.strictEqual(matchExtraPartner("www.amazon.se").name, "Amazon");
+assert.ok(matchExtraPartner("amazon.se").url.startsWith("https://onlineshopping.flysas.com/"));
+assert.strictEqual(matchExtraPartner("smile.amazon.se").name, "Amazon"); // subdomain
+assert.strictEqual(matchExtraPartner("amazon.de"), null); // only amazon.se configured
+assert.strictEqual(matchExtraPartner("notamazon.com"), null);
+
+// SAS Amazon Associates tag detection (the green-state signal for Amazon)
+assert.strictEqual(cameViaSasAmazonTag("?tag=sasonlinesh0f-21&ascsubtag=x"), true);
+assert.strictEqual(cameViaSasAmazonTag("?tag=someoneelse-21"), false);
+assert.strictEqual(cameViaSasAmazonTag(""), false);
 
 console.log("All matcher tests passed ✓");
