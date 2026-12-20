@@ -67,16 +67,17 @@ async function checkAndRender() {
     chipEl = null;
   }
 
-  const store = (await getStore(["index", "hidden", "adblockActive", "marketSnapshots"])) || {};
+  const store = (await getStore(["index", "hidden", "adblockActive", "marketSnapshots", "homeOnly"])) || {};
 
   const host = normalizeHost(location.hostname);
   if (host && store.hidden && store.hidden.includes(host)) return;
 
   const country = await getActiveCountry();
-  const hit = matchPartner(location.hostname, location.pathname, store.index, country);
+  const hit = matchPartner(location.hostname, location.pathname, store.index, country, !!store.homeOnly);
   // Fall back to the hardcoded list of partners SAS runs outside the API
   // (Amazon). null means this page is neither, so nothing to show.
-  const extra = hit ? null : matchExtraPartner(location.hostname);
+  let extra = hit ? null : matchExtraPartner(location.hostname);
+  if (extra && store.homeOnly && extra.country !== country) extra = null;
   if (!hit && !extra) return;
 
   const status = arrivalStatus(location.hostname, location.search,
@@ -97,17 +98,10 @@ async function checkAndRender() {
   }
 
   const name = (detail && detail.name) || (extra && extra.name) || (hit && hit.domain);
-  const points =
-    detail && detail.points
-      ? detail.commissionType === "fixed"
-        ? `${detail.points} pts`
-        : `${detail.points} pts / 100 kr`
-      : "";
-  // Only accept an https clickthrough (from the API for shops, or the hardcoded
-  // portal URL for extras); fall back to the portal home otherwise. Guards
-  // against a javascript:/data: URL ever reaching href.
+  const market = hit ? hit.country : extra.country;
+  const points = formatOfferPoints(detail, market);
   const rawUrl = (detail && detail.url) || (extra && extra.url) || "";
-  const href = /^https:\/\//i.test(rawUrl) ? rawUrl : PORTAL_HOME;
+  const {href, generic} = portalLink(rawUrl, PORTAL_HOME);
 
   // Colour reflects current arrival evidence, not confirmed tracking.
   const bgColor = isSasArrival ? "#136e2b" : status === "unknown" ? "#805600" : "#2f6fed";
@@ -131,7 +125,6 @@ async function checkAndRender() {
       : `Partner available — no current SAS arrival evidence`;
   Object.assign(statusEl.style, { color: "#fff", fontWeight: "600" });
   chip.append(statusEl);
-  const market = hit && hit.country;
   const snapshot = store.marketSnapshots && store.marketSnapshots[market || country];
   const catalogNote = document.createElement("span");
   catalogNote.textContent = !snapshot || !snapshot.fetchedAt ? `Catalog ${market || country}: unavailable`
@@ -141,7 +134,8 @@ async function checkAndRender() {
   link.href = href;
   link.target = "_blank";
   link.rel = "noopener noreferrer";
-  link.textContent = `${name}${points ? ` · ${points}` : ""} — shop via EuroBonus portal`;
+  const offerMarket = market ? `${market} offer${market !== country ? ` (home ${country})` : ""}` : "offer market unknown";
+  link.textContent = `${name} · ${offerMarket}${points ? ` · ${points}` : ""} — ${generic ? "open EuroBonus portal home" : "shop-specific EuroBonus link"}`;
   Object.assign(link.style, { color: "#fff", textDecoration: "underline", fontWeight: "600" });
   chip.append(link);
   if (store.adblockActive && !isSasArrival) {
@@ -202,7 +196,7 @@ history.replaceState = function () {
 
 // React immediately when the popup changes the active country.
 browser.runtime.onMessage.addListener((msg) => {
-  if (msg && (msg.type === "eb-country-changed" || msg.type === "eb-catalog-updated")) {
+  if (msg && (msg.type === "eb-country-changed" || msg.type === "eb-catalog-updated" || msg.type === "eb-home-only-changed")) {
     checkAndRender();
   }
 });

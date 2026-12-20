@@ -17,6 +17,7 @@ async function run(kind, address, referrer = '') {
     append(...items) { this.children.push(...items); }
     appendChild(item) { this.children.push(item); nodes.push(item); }
     addEventListener() {}
+    setAttribute() {}
     remove() { const n=nodes.indexOf(this); if(n>=0) nodes.splice(n,1); }
   }
   const loc = new URL(address);

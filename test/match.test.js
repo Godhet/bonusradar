@@ -52,6 +52,12 @@ assert.strictEqual(matchPartner("adlibris.com", "/", index, "DK").id, "A-SE");
 // only listed in one country's catalog -> still matches regardless of active country
 assert.strictEqual(matchPartner("www.elkjop.no", "/", index, "SE").id, "ELK-NO");
 
+// Home-only filtering occurs before path and fallback selection.
+const splitIndex = mergeIndices(buildIndex({'split.example':'home'},'SE'), buildIndex({'split.example/special':'foreign'},'NO'));
+assert.strictEqual(matchPartner('split.example','/special/item',splitIndex,'SE',true).id,'home');
+assert.strictEqual(matchPartner('split.example','/special/item',splitIndex,'DK',true),null);
+assert.strictEqual(matchPartner('split.example','/special/item',splitIndex,'DK',false).id,'foreign');
+
 // extra partners (Amazon etc.) — matched by host, www/subdomain aware, not in the API index
 assert.strictEqual(matchPartner("www.amazon.se", "/", index), null); // not in API index
 assert.strictEqual(matchExtraPartner("www.amazon.se").name, "Amazon");

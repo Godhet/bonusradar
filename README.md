@@ -39,7 +39,18 @@ and the tracked clickthrough URL.
 `nb`/`nn`/`no` → Norway, `da` → Denmark, anything else defaults to Sweden).
 Click the toolbar icon to override it — useful if a shop is a partner in more
 than one market and you want the widget to use the tracked link for the
-market you're actually a EuroBonus member in.
+market you're actually a EuroBonus member in. Offers show the catalog market;
+a foreign-market fallback is labeled with both offer and home markets. Enable
+**Home-market offers only** in the extension popup to suppress foreign offers.
+The userscript has the same toggle on its banner; when it hides the only offer,
+the banner keeps the toggle accessible without showing that offer. Amazon.se
+is treated as a Swedish offer. Shop counts count distinct shop IDs, not domain
+aliases.
+
+Offers with commission type `fixed` show points; type `percent` shows
+points per 100 SEK, NOK or DKK as appropriate. Other commission types have no
+rate displayed. A shop-specific portal link is labeled separately from a
+fallback link to the generic portal home.
 
 The widget reports three kinds of **current-page evidence**, always with a
 portal link:

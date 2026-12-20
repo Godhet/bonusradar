@@ -46,6 +46,33 @@
 
   const COUNTRY_LOCALE = { SE: "sv-SE", NO: "nb-NO", DK: "da-DK" };
 
+  const CURRENCY = { SE: "SEK", NO: "NOK", DK: "DKK" };
+  function formatOfferPoints(detail, country) {
+    if (!detail) return "";
+    const points = Number(detail.points);
+    if (!Number.isFinite(points) || points <= 0) return "";
+    if (detail.commissionType === "fixed") return `${points} pts`;
+    if (detail.commissionType === "percent" && CURRENCY[country]) return `${points} pts / 100 ${CURRENCY[country]}`;
+    return "";
+  }
+  function countShopIds(index) {
+    const ids = new Set();
+    for (const entries of Object.values(index || {})) {
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) if (entry && entry.id != null) ids.add(String(entry.id));
+    }
+    return ids.size;
+  }
+  function portalLink(raw, portalHome) {
+    try {
+      const url = new URL(raw);
+      if (url.protocol !== "https:") throw new Error("not https");
+      const home = new URL(portalHome);
+      const generic = url.origin === home.origin && (url.pathname === "/" || url.pathname === "");
+      return {href:url.href, generic};
+    } catch { return {href:portalHome, generic:true}; }
+  }
+
   function normalizeHost(input) {
     if (!input) return null;
     try {
@@ -93,7 +120,7 @@
     return merged;
   }
 
-  function matchPartner(host, path, index, preferredCountry) {
+  function matchPartner(host, path, index, preferredCountry, homeOnly = false) {
     const h = normalizeHost(host);
     if (!h || !index) return null;
 
@@ -118,7 +145,7 @@
     };
 
     for (const c of candidates) {
-      const hit = pickFrom(index[c]);
+      const hit = pickFrom(homeOnly ? (index[c] || []).filter(e => e.country === preferredCountry) : index[c]);
       if (hit) return { id: hit.id, domain: c, country: hit.country };
     }
     return null;
@@ -129,6 +156,7 @@
   // page (the tracked entry point); no points, the API gives us none.
   const EXTRA_PARTNERS = {
     "amazon.se": {
+      country: "SE",
       name: "Amazon",
       url: "https://onlineshopping.flysas.com/sv-SE/butiker/amazon/018ead91-a62a-71c0-b877-9faf0d120af4",
     },
@@ -253,6 +281,7 @@
         (snap.index[domain] ||= []).push(entry); snap.count++;
       }
     }
+    for (const snap of Object.values(snapshots)) if (snap.index) snap.count = countShopIds(snap.index);
     return snapshots;
   }
   // Read each market independently. Legacy caches are read-only fallbacks;
@@ -269,7 +298,7 @@
       const failureApplies = !!failure && (!base || failure.failedAt >= (base.fetchedAt || 0));
       return {
         index: base && base.index || {},
-        count: base && base.count || 0,
+        count: base && base.index ? countShopIds(base.index) : 0,
         fetchedAt: base && base.fetchedAt || 0,
         stale: !base || failureApplies || (!saved && !!base.stale),
         failures: failureApplies ? failure.failures : 0,
@@ -293,7 +322,8 @@
         attempted = true;
         const map = await fetchShopList(COUNTRY_LOCALE[country]);
         if (map) {
-          await storeSet(`catalog:${country}`, {index:buildIndex(map,country),count:Object.keys(map).length,fetchedAt:Date.now()});
+          const index = buildIndex(map,country);
+          await storeSet(`catalog:${country}`, {index,count:countShopIds(index),fetchedAt:Date.now()});
         } else {
           const failures=(old.failures || 0)+1;
           const failedAt = Date.now();
@@ -486,10 +516,14 @@
     if (host && hidden.includes(host)) return;
 
     const country = await getActiveCountry();
-    const hit = matchPartner(location.hostname, location.pathname, index, country);
-    // Fall back to the hardcoded partners SAS runs outside the API (Amazon).
-    const extra = hit ? null : matchExtraPartner(location.hostname);
-    if (!hit && !extra) return;
+    const homeOnly = !!(await storeGet("homeOnly", false));
+    const hit = matchPartner(location.hostname, location.pathname, index, country, homeOnly);
+    const unfiltered = homeOnly && !hit ? matchPartner(location.hostname, location.pathname, index, country) : null;
+    // Keep the control accessible when home-only hides a foreign-only offer.
+    let extra = hit ? null : matchExtraPartner(location.hostname);
+    const hiddenForeign = homeOnly && !hit && !(extra && extra.country === country) && (!!unfiltered || !!extra);
+    if (extra && homeOnly && extra.country !== country) extra = null;
+    if (!hit && !extra && !hiddenForeign) return;
 
     const status = arrivalStatus(location.hostname, location.search,
       pageUrl === landingUrl ? document.referrer : "");
@@ -500,17 +534,11 @@
     const detail = hit ? await getDetail(hit.id, hit.country) : null;
     const adblockActive = isSasArrival ? false : index ? await ensureAdblockStatus() : await storeGet("adblockActive", false);
 
-    const name = (detail && detail.name) || (extra && extra.name) || (hit && hit.domain);
-    const points =
-      detail && detail.points
-        ? detail.commissionType === "fixed"
-          ? `${detail.points} pts`
-          : `${detail.points} pts / 100 kr`
-        : "";
-    // Only accept an https clickthrough (API for shops, hardcoded portal URL
-    // for extras); guards against a javascript:/data: URL ever reaching href.
+    const name = hiddenForeign ? "Foreign offer hidden" : (detail && detail.name) || (extra && extra.name) || (hit && hit.domain);
+    const market = hit ? hit.country : extra && extra.country;
+    const points = formatOfferPoints(detail, market);
     const rawUrl = (detail && detail.url) || (extra && extra.url) || "";
-    const href = /^https:\/\//i.test(rawUrl) ? rawUrl : PORTAL_HOME;
+    const {href, generic} = portalLink(rawUrl, PORTAL_HOME);
 
     const bgColor = isSasArrival ? "#136e2b" : status === "unknown" ? "#805600" : "#2f6fed";
     const borderColor = isSasArrival ? "#1e9e3d" : status === "unknown" ? "#d5a12b" : "#6ea1f7";
@@ -526,14 +554,13 @@
     });
 
     const statusEl = document.createElement("span");
-    statusEl.textContent = status === "sas"
+    statusEl.textContent = hiddenForeign ? "Foreign offer hidden — home-only is on" : status === "sas"
       ? `SAS arrival detected — points not guaranteed`
       : status === "unknown"
         ? `Affiliate source unknown — SAS not confirmed`
         : `Partner available — no current SAS arrival evidence`;
     Object.assign(statusEl.style, { color: "#fff", fontWeight: "600" });
     chip.append(statusEl);
-    const market = hit && hit.country;
     const snapshot = catalog.snapshots[market || country];
     const catalogNote = document.createElement("span");
     catalogNote.textContent = !snapshot || !snapshot.fetchedAt ? `Catalog ${market || country}: unavailable`
@@ -543,7 +570,8 @@
     link.href = href;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
-    link.textContent = `${name}${points ? ` · ${points}` : ""} — shop via EuroBonus portal`;
+    const offerMarket = market ? `${market} offer${market !== country ? ` (home ${country})` : ""}` : "offer market unknown";
+    link.textContent = `${name}${hiddenForeign ? "" : ` · ${offerMarket}`}${points ? ` · ${points}` : ""} — ${generic ? "open EuroBonus portal home" : "shop-specific EuroBonus link"}`;
     Object.assign(link.style, { color: "#fff", textDecoration: "underline", fontWeight: "600" });
     chip.append(link);
     if (adblockActive) {
@@ -567,6 +595,17 @@
     });
     countryBtn.addEventListener("click", promptForCountry);
     chip.append(countryBtn);
+
+    const homeBtn = document.createElement("button");
+    homeBtn.textContent = `Home only: ${homeOnly ? "on" : "off"}`;
+    homeBtn.title = "Show offers from home market only";
+    homeBtn.setAttribute("aria-pressed", String(homeOnly));
+    Object.assign(homeBtn.style, {background:"rgba(255,255,255,.18)",color:"#fff",border:"0",borderRadius:"5px",cursor:"pointer",padding:"3px 6px"});
+    homeBtn.addEventListener("click", async () => {
+      await storeSet("homeOnly", !homeOnly);
+      checkAndRender();
+    });
+    chip.append(homeBtn);
 
     const close = document.createElement("button");
     close.textContent = "✕";

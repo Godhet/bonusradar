@@ -67,7 +67,10 @@ async function fetchShopList(locale) {
 
 // Upgrade the old merged cache without asserting any new freshness.
 function migrateSnapshots(stored) {
-  if (stored.marketSnapshots) return stored.marketSnapshots;
+  if (stored.marketSnapshots) {
+    for (const snap of Object.values(stored.marketSnapshots)) if (snap.index) snap.count = countShopIds(snap.index);
+    return stored.marketSnapshots;
+  }
   const snapshots = {};
   for (const [domain, entries] of Object.entries(stored.index || {})) {
     if (!Array.isArray(entries)) continue;
@@ -77,6 +80,7 @@ function migrateSnapshots(stored) {
       (snap.index[domain] ||= []).push(entry); snap.count++;
     }
   }
+  for (const snap of Object.values(snapshots)) snap.count = countShopIds(snap.index);
   return snapshots;
 }
 
@@ -91,7 +95,10 @@ async function refresh(force = true) {
       const old = snapshots[country] || {index: {}, count: 0, fetchedAt: 0, failures: 0, nextRetry: 0, stale: true};
       if (!force && ((old.nextRetry && old.nextRetry > now) || (!old.stale && now - old.fetchedAt < CATALOG_TTL_MS))) return;
       const map = await fetchShopList(COUNTRY_LOCALE[country]);
-      if (map) snapshots[country] = { index: buildIndex(map, country), count: Object.keys(map).length, fetchedAt: Date.now(), stale: false, failures: 0, nextRetry: 0 };
+      if (map) {
+        const index = buildIndex(map, country);
+        snapshots[country] = { index, count: countShopIds(index), fetchedAt: Date.now(), stale: false, failures: 0, nextRetry: 0 };
+      }
       else {
         const failures = (old.failures || 0) + 1;
         snapshots[country] = { ...old, stale: true, failures, nextRetry: Date.now() + Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(failures - 1, 10)) };

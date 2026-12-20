@@ -20,7 +20,7 @@ async function backgroundTest() {
   const now=Date.now();
   const data={}; const tabs=[]; const alarms=[];
   let phase=1;
-  const maps={SE:{'se.example':'se-old'},NO:{'no.example':'no-old'},DK:{'dk.example':'dk-old'}};
+  const maps={SE:{'se.example':'se-old','se-other.example':'se-old'},NO:{'no.example':'no-old'},DK:{'dk.example':'dk-old'}};
   const fetch=async url=>{
     const country = url.includes('/sv-SE/') ? 'SE' : url.includes('/nb-NO/') ? 'NO' : 'DK';
     if(phase>=2 && country==='SE') {
@@ -38,7 +38,10 @@ async function backgroundTest() {
   await vm.runInContext('refresh()',ctx);
   const old=JSON.parse(JSON.stringify(data));
   assert.ok(old.index['se.example']);
+  assert.equal(old.marketSnapshots.SE.count,1,'aliases for the same shop count once');
+  data.marketSnapshots.SE.count=99; // Legacy snapshots stored domain-key counts.
   phase=2; await vm.runInContext('refresh()',ctx);
+  assert.equal(data.marketSnapshots.SE.count,1,'stale legacy counts are corrected');
   assert.ok(data.index['se.example'], 'failed SE snapshot must survive');
   assert.equal(data.index['se.example'][0].id,'se-old');
   assert.equal(data.index['no.example'][0].id,'no-new');
@@ -86,7 +89,7 @@ function dom() {
   const nodes=[];
   class Element { constructor(tag){this.tag=tag;this.children=[];this.style={};this.textContent='';}
     append(...x){this.children.push(...x)} appendChild(x){this.children.push(x);nodes.push(x)}
-    addEventListener(){} remove(){const i=nodes.indexOf(this);if(i>=0)nodes.splice(i,1)} }
+    addEventListener(){} setAttribute(){} remove(){const i=nodes.indexOf(this);if(i>=0)nodes.splice(i,1)} }
   return {nodes,document:{referrer:'',createElement:t=>new Element(t),documentElement:new Element('html')}};
 }
 const text=e=>[e.textContent,...e.children.map(text)].join(' ');
@@ -145,7 +148,7 @@ async function userscriptPartialTest() {
     window:{addEventListener(){}},history:{pushState(){},replaceState(){}},requestAnimationFrame:fn=>fn(),
     setInterval:fn=>{poll=fn;},
     console:{log(){},warn(){}},GM:{getValue:async(k,d)=>data[k]??d,setValue:async(k,v)=>{data[k]=v;}},
-    fetch:async url=>{const c=url.includes('/sv-SE/')?'SE':url.includes('/nb-NO/')?'NO':'DK'; if(c==='SE')throw Error('offline'); return {ok:true,json:async()=>({[c.toLowerCase()+'.example']:c.toLowerCase()+'-new'})};},
+    fetch:async url=>{const c=url.includes('/sv-SE/')?'SE':url.includes('/nb-NO/')?'NO':'DK'; if(c==='SE')throw Error('offline'); const m={[c.toLowerCase()+'.example']:c.toLowerCase()+'-new'}; if(c==='NO')m['no-alias.example']='no-new'; return {ok:true,json:async()=>m};},
     AbortController,setTimeout:(fn,ms)=>{const t=setTimeout(fn,ms);t.unref();return t;},clearTimeout});
   vm.runInContext(userSource(),ctx);
   for(let i=0;i<60;i++)await tick();
@@ -157,6 +160,7 @@ async function userscriptPartialTest() {
   assert.equal(assembled.snapshots.SE.stale,true);
   assert.ok(assembled.snapshots.SE.nextRetry>Date.now());
   assert.equal(data['catalog:NO'].index['no.example'][0].id,'no-new');
+  assert.equal(data['catalog:NO'].count,1,'duplicate NO shop IDs count once');
   assert.equal(data['catalog:SE'],undefined, 'failure must never write success snapshot');
   assert.match(text(nodes.at(-1)),/SE catalog stale/);
   assert.ok(poll); await poll();
@@ -196,20 +200,25 @@ async function userscriptMigrationTest() {
 }
 async function popupTest() {
   const select={value:'',addEventListener(){}};
+  const box={checked:false,addEventListener(k,f){this.handler=f;}};
   const status={textContent:''};
-  const document={getElementById:id=>id==='country'?select:status};
-  const data={}; const listener=event();
-  const browser={storage:{local:store(data),onChanged:listener},tabs:{}};
-  const ctx=vm.createContext({document,browser,detectCountry:()=> 'SE'});
+  const document={getElementById:id=>id==='country'?select:id==='home-only'?box:status};
+  const data={}; const listener=event(); const messages=[];
+  const browser={storage:{local:store(data),onChanged:listener},tabs:{query:async()=>[{id:1}],sendMessage:async(id,msg)=>messages.push(msg)}};
+  const {countShopIds} = require('../lib/match.js');
+  const ctx=vm.createContext({document,browser,countShopIds,detectCountry:()=> 'SE'});
   vm.runInContext(source('popup.js'),ctx);
   for(let i=0;i<4;i++) await tick();
   assert.match(status.textContent,/SE: catalog unavailable/);
   assert.match(status.textContent,/NO: catalog unavailable/);
-  data.marketSnapshots={SE:{count:1,fetchedAt:Date.now(),stale:true}};
+  data.marketSnapshots={SE:{count:99,index:{'a.example':[{id:'same'}],'b.example':[{id:'same'}]},fetchedAt:Date.now(),stale:true}};
   listener.fn({marketSnapshots:{}},'local');
   for(let i=0;i<4;i++)await tick();
   assert.match(status.textContent,/SE: 1 shops \(stale\)/);
-  console.log('popup reports missing and stale catalogs passed');
+  box.checked=true; await box.handler(); assert.equal(data.homeOnly,true);
+  assert.ok(messages.some(m=>m.type==='eb-home-only-changed'));
+  box.checked=false; await box.handler(); assert.equal(data.homeOnly,false);
+  console.log('popup reports distinct IDs, missing/stale catalogs and toggles home-only passed');
 }
 
 async function userscriptSimultaneousCommitTest(order, mode) {
