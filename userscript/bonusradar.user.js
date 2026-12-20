@@ -214,37 +214,104 @@
 
   // ---- Shop list + index (mirrors background.js's refresh(), run inline) ----
 
+  const CATALOG_TIMEOUT_MS = 5000;
+  const RETRY_BASE_MS = 60 * 1000;
+  const RETRY_MAX_MS = 60 * 60 * 1000;
+
+  function validShopMap(map) {
+    if (!map || typeof map !== "object" || Array.isArray(map)) return false;
+    const entries = Object.entries(map);
+    return entries.length > 0 && entries.every(([key, id]) => {
+      const parsed = parseShopKey(key);
+      return parsed && /^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/i.test(parsed.domain) &&
+        (typeof id === "string" && id.trim() !== "" || typeof id === "number" && Number.isFinite(id));
+    });
+  }
   async function fetchShopList(locale) {
+    const controller = new AbortController(); let timer;
     try {
-      const res = await fetch(`${API_BASE}/${locale}/shops`, { credentials: "omit" });
-      if (!res.ok) return null;
-      const map = await res.json();
-      if (map && typeof map === "object" && Object.keys(map).length > 0) return map;
-    } catch (_) {}
-    return null;
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => { controller.abort(); reject(new Error("catalog timeout")); }, CATALOG_TIMEOUT_MS);
+      });
+      const request = (async () => {
+        const res = await fetch(`${API_BASE}/${locale}/shops`, {credentials:"omit", signal:controller.signal});
+        if (!res.ok) throw new Error("catalog HTTP failure");
+        return await res.json();
+      })();
+      const map = await Promise.race([request, timeout]);
+      return validShopMap(map) ? map : null;
+    } catch (_) { return null; } finally { clearTimeout(timer); }
+  }
+  function migrateSnapshots(index, fetchedAt, current) {
+    if (current) return current;
+    const snapshots = {};
+    for (const [domain, entries] of Object.entries(index || {})) {
+      if (!Array.isArray(entries)) continue;
+      for (const entry of entries) {
+        if (!COUNTRY_LOCALE[entry.country]) continue;
+        const snap = snapshots[entry.country] ||= {index:{},count:0,fetchedAt:fetchedAt || 0,stale:true,failures:0,nextRetry:0};
+        (snap.index[domain] ||= []).push(entry); snap.count++;
+      }
+    }
+    return snapshots;
+  }
+  let refreshInFlight = null;
+  let retryTimer = null;
+  async function refreshCatalog() {
+    if (refreshInFlight) return refreshInFlight;
+    refreshInFlight = (async () => {
+      const previousIndex = await storeGet("index", null);
+      const previousAt = await storeGet("fetchedAt", 0);
+      const snapshots = migrateSnapshots(previousIndex, previousAt, await storeGet("marketSnapshots", null));
+      const now = Date.now(); let attempted = false;
+      const startedWith = Object.fromEntries(Object.keys(COUNTRY_LOCALE).map(c => [c, snapshots[c] && snapshots[c].fetchedAt || 0]));
+      await Promise.all(Object.keys(COUNTRY_LOCALE).map(async country => {
+        const old = snapshots[country] || {index:{},count:0,fetchedAt:0,stale:true,failures:0,nextRetry:0};
+        if ((old.nextRetry && old.nextRetry > now) || (!old.stale && now - old.fetchedAt < INDEX_TTL_MS)) return;
+        attempted = true;
+        const map = await fetchShopList(COUNTRY_LOCALE[country]);
+        if (map) snapshots[country] = {index:buildIndex(map,country),count:Object.keys(map).length,fetchedAt:Date.now(),stale:false,failures:0,nextRetry:0};
+        else { const failures=(old.failures || 0)+1; snapshots[country]={...old,stale:true,failures,nextRetry:Date.now()+Math.min(RETRY_MAX_MS,RETRY_BASE_MS * 2 ** Math.min(failures-1,10))}; }
+      }));
+      if (attempted) {
+        // Another userscript tab may have finished while our requests were in
+        // flight. Preserve any newer successful snapshot before publishing.
+        const latest = await storeGet("marketSnapshots", null);
+        if (latest) for (const country of Object.keys(COUNTRY_LOCALE)) {
+          const other = latest[country], own = snapshots[country];
+          if (other && other.fetchedAt > startedWith[country] &&
+              (!own || other.fetchedAt > own.fetchedAt || (own.stale && other.fetchedAt >= own.fetchedAt))) snapshots[country] = other;
+        }
+        await storeSet("marketSnapshots", snapshots);
+        await storeSet("index", mergeIndices(...Object.values(snapshots).map(s=>s.index)));
+        await storeSet("counts", Object.fromEntries(Object.entries(snapshots).map(([c,s])=>[c,s.count])));
+      }
+      const retries=Object.values(snapshots).filter(s=>s.stale && s.nextRetry).map(s=>s.nextRetry);
+      if (retryTimer) clearTimeout(retryTimer);
+      if (retries.length) retryTimer=setTimeout(()=>{retryTimer=null;refreshCatalog();}, Math.max(1000,Math.min(...retries)-Date.now()));
+      return attempted;
+    })();
+    try { const changed=await refreshInFlight; if(changed) checkAndRender(); } finally { refreshInFlight=null; }
+  }
+  async function ensureIndex() {
+    const index = await storeGet("index", null);
+    refreshCatalog().catch(()=>{});
+    return index;
   }
 
-  async function ensureIndex() {
-    const fetchedAt = (await storeGet("fetchedAt", 0)) || 0;
-    let index = await storeGet("index", null);
-    if (index && Date.now() - fetchedAt < INDEX_TTL_MS) return index;
-
-    const counts = {};
-    const perCountryIndex = [];
-    for (const country of Object.keys(COUNTRY_LOCALE)) {
-      const map = await fetchShopList(COUNTRY_LOCALE[country]);
-      if (!map) continue;
-      counts[country] = Object.keys(map).length;
-      perCountryIndex.push(buildIndex(map, country));
-    }
-
-    if (perCountryIndex.length === 0) return index; // keep stale data over nothing
-
-    index = mergeIndices(...perCountryIndex);
-    await storeSet("index", index);
-    await storeSet("counts", counts);
-    await storeSet("fetchedAt", Date.now());
-    return index;
+  async function fetchDetailJSON(url) {
+    const controller = new AbortController(); let timer;
+    try {
+      const timeout = new Promise((_, reject) => {
+        timer = setTimeout(() => { controller.abort(); reject(new Error("detail timeout")); }, CATALOG_TIMEOUT_MS);
+      });
+      const request = (async () => {
+        const res = await fetch(url, {credentials: "omit", signal: controller.signal});
+        if (!res.ok) throw new Error("detail HTTP failure");
+        return await res.json();
+      })();
+      return await Promise.race([request, timeout]);
+    } finally { clearTimeout(timer); }
   }
 
   async function getDetail(id, country) {
@@ -254,11 +321,7 @@
     if (cached && Date.now() - cached.at < DETAIL_TTL_MS) return cached.v;
 
     try {
-      const res = await fetch(`${API_BASE}/${locale}/shops/${encodeURIComponent(id)}`, {
-        credentials: "omit",
-      });
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      const json = await res.json();
+      const json = await fetchDetailJSON(`${API_BASE}/${locale}/shops/${encodeURIComponent(id)}`);
       const d = json && json.data;
       if (!d) return null;
       const v = {
@@ -402,8 +465,6 @@
     }
 
     const index = await ensureIndex();
-    if (!index) return;
-
     const host = normalizeHost(location.hostname);
     const hidden = (await storeGet("hidden", [])) || [];
     if (host && hidden.includes(host)) return;
@@ -421,7 +482,7 @@
     // Enrichment (points + tracked URL) only exists for API shops; extra
     // partners aren't in the API, so no detail and no points.
     const detail = hit ? await getDetail(hit.id, hit.country) : null;
-    const adblockActive = isSasArrival ? false : await ensureAdblockStatus();
+    const adblockActive = isSasArrival ? false : index ? await ensureAdblockStatus() : await storeGet("adblockActive", false);
 
     const name = (detail && detail.name) || (extra && extra.name) || (hit && hit.domain);
     const points =
@@ -456,6 +517,13 @@
         : `Partner available — no current SAS arrival evidence`;
     Object.assign(statusEl.style, { color: "#fff", fontWeight: "600" });
     chip.append(statusEl);
+    const snapshots = await storeGet("marketSnapshots", null);
+    const market = hit && hit.country;
+    const snapshot = snapshots && snapshots[market || country];
+    const catalogNote = document.createElement("span");
+    catalogNote.textContent = !snapshot || !snapshot.fetchedAt ? `Catalog ${market || country}: unavailable`
+      : `${market !== country && market ? `Using ${market} catalog; ` : ""}${snapshot.stale || Date.now() - snapshot.fetchedAt >= INDEX_TTL_MS ? `${market || country} catalog stale` : `${market || country} catalog`}`;
+    chip.append(catalogNote);
     const link = document.createElement("a");
     link.href = href;
     link.target = "_blank";
@@ -532,4 +600,14 @@
 
   registerCountryMenu();
   checkAndRender();
+  // Some userscript managers lack cross-tab GM value-change listeners. Poll
+  // the local cache only (no network) so another tab's completed refresh is
+  // reflected on this page as well.
+  let observedCatalog;
+  storeGet("marketSnapshots", null).then(value => { observedCatalog = JSON.stringify(value); });
+  if (typeof setInterval === "function") setInterval(async () => {
+    const current = JSON.stringify(await storeGet("marketSnapshots", null));
+    if (observedCatalog !== undefined && current !== observedCatalog) checkAndRender();
+    observedCatalog = current;
+  }, 30000);
 })();

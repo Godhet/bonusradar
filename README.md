@@ -19,7 +19,14 @@ https://onlineshopping.loyaltykey.com/api/browser-extension/sas/<locale>/shops
 (`sv-SE`, `nb-NO`, `da-DK`) — each returns a `{ "domain": "shopId" }` map. The
 three maps are merged locally into one index; a domain that's a partner in
 more than one market keeps a separate entry per market, since the shop id,
-points rate and tracked clickthrough link are market-specific.
+points rate and tracked clickthrough link are market-specific. Each validated
+market snapshot keeps its own last-success timestamp. Failed markets retain
+last-known data, are marked stale and retry with capped backoff; another
+market's successful refresh does not make them fresh. Catalog requests time out.
+The popup shows unavailable or stale catalogs, and the widget identifies the
+market it used when falling back to another market. A fresh install with no
+catalog can still flag the hardcoded Amazon partner. Open extension tabs are
+notified after refresh; userscript tabs check their shared cache periodically.
 
 The current tab's hostname is matched **locally** against that index (so your
 browsing isn't sent anywhere). Only when you're actually on a partner site
@@ -71,8 +78,7 @@ ever adds Amazon to the API proper, the hardcoded entry can just be removed.
 1. Go to `about:debugging#/runtime/this-firefox`
 2. **Load Temporary Add-on…** → pick this folder's `manifest.json` (or run
    `python3 build.py` and pick the resulting `.xpi`)
-3. Open the extension's console (Inspect on this Firefox page) — you should see
-   a line like `loaded shops — SE: 454, NO: 236, DK: 272; adlibris.com present: true`
+3. Open the popup to check catalog availability and freshness.
 4. Visit `https://www.adlibris.com/sv` — the widget should appear as a small
    badge top-right.
 

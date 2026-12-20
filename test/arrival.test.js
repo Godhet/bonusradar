@@ -21,7 +21,8 @@ async function run(kind, address, referrer = '') {
   }
   const loc = new URL(address);
   const document = { referrer, createElement: t => new Element(t), documentElement: new Element('html') };
-  const cache = { index, fetchedAt:Date.now(), country:'SE', hidden:[], adblockCheckedAt:Date.now(), adblockActive:false, 'detail:SE:s':{at:Date.now(),v:detail} };
+  const cache = { index, fetchedAt:Date.now(), country:'SE', hidden:[], adblockCheckedAt:Date.now(), adblockActive:false, 'detail:SE:s':{at:Date.now(),v:detail},
+    marketSnapshots: Object.fromEntries(['SE','NO','DK'].map(c=>[c,{index:c==='SE'?index:{},count:1,fetchedAt:Date.now(),stale:false,nextRetry:0}])) };
   const listeners = {};
   let networkCalls = 0;
   const ctx = { URL, URLSearchParams, console:{log(){}}, location:loc, document, navigator:{language:'sv-SE'},

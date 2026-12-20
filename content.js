@@ -67,8 +67,7 @@ async function checkAndRender() {
     chipEl = null;
   }
 
-  const store = await getStore(["index", "hidden", "adblockActive"]);
-  if (!store || !store.index) return;
+  const store = (await getStore(["index", "hidden", "adblockActive", "marketSnapshots"])) || {};
 
   const host = normalizeHost(location.hostname);
   if (host && store.hidden && store.hidden.includes(host)) return;
@@ -132,6 +131,12 @@ async function checkAndRender() {
       : `Partner available — no current SAS arrival evidence`;
   Object.assign(statusEl.style, { color: "#fff", fontWeight: "600" });
   chip.append(statusEl);
+  const market = hit && hit.country;
+  const snapshot = store.marketSnapshots && store.marketSnapshots[market || country];
+  const catalogNote = document.createElement("span");
+  catalogNote.textContent = !snapshot || !snapshot.fetchedAt ? `Catalog ${market || country}: unavailable`
+    : `${market !== country && market ? `Using ${market} catalog; ` : ""}${snapshot.stale || Date.now() - snapshot.fetchedAt >= 86400000 ? `${market || country} catalog stale` : `${market || country} catalog`}`;
+  chip.append(catalogNote);
   const link = document.createElement("a");
   link.href = href;
   link.target = "_blank";
@@ -197,7 +202,7 @@ history.replaceState = function () {
 
 // React immediately when the popup changes the active country.
 browser.runtime.onMessage.addListener((msg) => {
-  if (msg && msg.type === "eb-country-changed") {
+  if (msg && (msg.type === "eb-country-changed" || msg.type === "eb-catalog-updated")) {
     checkAndRender();
   }
 });

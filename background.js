@@ -31,44 +31,83 @@ const CONTROL_HOST = "onlineshopping.loyaltykey.com";
 const BAIT_TIMEOUT_MS = 4000;
 // =================================================
 
-async function fetchShopList(locale) {
-  try {
-    const res = await fetch(`${API_BASE}/${locale}/shops`, { credentials: "omit" });
-    if (!res.ok) return null;
-    const map = await res.json();
-    if (map && typeof map === "object" && Object.keys(map).length > 0) return map;
-  } catch (_) {
-    // network hiccup, treated as "no data for this country" below
-  }
-  return null;
+const CATALOG_TIMEOUT_MS = 5000;
+const RETRY_BASE_MS = 60 * 1000;
+const RETRY_MAX_MS = 60 * 60 * 1000;
+const CATALOG_TTL_MS = 24 * 60 * 60 * 1000;
+
+// A malformed response must never replace a last-known-good market.
+function validShopMap(map) {
+  if (!map || typeof map !== "object" || Array.isArray(map)) return false;
+  const entries = Object.entries(map);
+  return entries.length > 0 && entries.every(([key, id]) => {
+    const parsed = parseShopKey(key);
+    return parsed && /^(?:[a-z0-9-]+\.)+[a-z0-9-]+$/i.test(parsed.domain) &&
+      (typeof id === "string" && id.trim() !== "" || typeof id === "number" && Number.isFinite(id));
+  });
 }
 
-async function refresh() {
-  const counts = {};
-  const perCountryIndex = [];
+async function fetchShopList(locale) {
+  const controller = new AbortController();
+  let timer;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => { controller.abort(); reject(new Error("catalog timeout")); }, CATALOG_TIMEOUT_MS);
+    });
+    const request = (async () => {
+      const res = await fetch(`${API_BASE}/${locale}/shops`, { credentials: "omit", signal: controller.signal });
+      if (!res.ok) throw new Error("catalog HTTP failure");
+      return await res.json();
+    })();
+    const map = await Promise.race([request, timeout]);
+    return validShopMap(map) ? map : null;
+  } catch (_) { return null; }
+  finally { clearTimeout(timer); }
+}
 
-  for (const country of Object.keys(COUNTRY_LOCALE)) {
-    const map = await fetchShopList(COUNTRY_LOCALE[country]);
-    if (!map) {
-      console.warn(`[Bonusradar] could not load the shop list for ${country}`);
-      continue;
+// Upgrade the old merged cache without asserting any new freshness.
+function migrateSnapshots(stored) {
+  if (stored.marketSnapshots) return stored.marketSnapshots;
+  const snapshots = {};
+  for (const [domain, entries] of Object.entries(stored.index || {})) {
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      if (!COUNTRY_LOCALE[entry.country]) continue;
+      const snap = snapshots[entry.country] ||= { index: {}, fetchedAt: stored.fetchedAt || 0, count: 0, stale: true, failures: 0, nextRetry: 0 };
+      (snap.index[domain] ||= []).push(entry); snap.count++;
     }
-    counts[country] = Object.keys(map).length;
-    perCountryIndex.push(buildIndex(map, country));
   }
+  return snapshots;
+}
 
-  if (perCountryIndex.length === 0) {
-    console.warn("[Bonusradar] could not load any shop list");
-    return;
-  }
-
-  const index = mergeIndices(...perCountryIndex);
-  await browser.storage.local.set({ index, counts, fetchedAt: Date.now() });
-  console.log(
-    `[Bonusradar] loaded shops — ${Object.entries(counts)
-      .map(([c, n]) => `${c}: ${n}`)
-      .join(", ")}; adlibris.com present: ${!!index["adlibris.com"]}`
-  );
+let refreshInFlight = null;
+async function refresh(force = true) {
+  if (refreshInFlight) return refreshInFlight;
+  refreshInFlight = (async () => {
+    const stored = await browser.storage.local.get(["marketSnapshots", "index", "fetchedAt"]);
+    const snapshots = migrateSnapshots(stored);
+    const now = Date.now();
+    await Promise.all(Object.keys(COUNTRY_LOCALE).map(async country => {
+      const old = snapshots[country] || {index: {}, count: 0, fetchedAt: 0, failures: 0, nextRetry: 0, stale: true};
+      if (!force && ((old.nextRetry && old.nextRetry > now) || (!old.stale && now - old.fetchedAt < CATALOG_TTL_MS))) return;
+      const map = await fetchShopList(COUNTRY_LOCALE[country]);
+      if (map) snapshots[country] = { index: buildIndex(map, country), count: Object.keys(map).length, fetchedAt: Date.now(), stale: false, failures: 0, nextRetry: 0 };
+      else {
+        const failures = (old.failures || 0) + 1;
+        snapshots[country] = { ...old, stale: true, failures, nextRetry: Date.now() + Math.min(RETRY_MAX_MS, RETRY_BASE_MS * 2 ** Math.min(failures - 1, 10)) };
+      }
+    }));
+    const index = mergeIndices(...Object.values(snapshots).map(s => s.index));
+    const counts = Object.fromEntries(Object.entries(snapshots).map(([c,s]) => [c,s.count]));
+    await browser.storage.local.set({marketSnapshots: snapshots, index, counts});
+    const retries = Object.values(snapshots).filter(s=>s.stale && s.nextRetry).map(s=>s.nextRetry);
+    if (retries.length) browser.alarms.create("bonusradar-retry", {when: Math.max(Date.now() + 1000, Math.min(...retries))});
+    try {
+      const tabs = await browser.tabs.query({});
+      await Promise.all(tabs.filter(t=>t.id != null).map(t=>browser.tabs.sendMessage(t.id, {type:"eb-catalog-updated"}).catch(()=>{})));
+    } catch (_) {}
+  })();
+  try { return await refreshInFlight; } finally { refreshInFlight = null; }
 }
 
 // Bait-check: a bare no-cors fetch to a host. Returns true if the request
@@ -111,6 +150,21 @@ async function checkAdblock() {
   );
 }
 
+async function fetchDetailJSON(url) {
+  const controller = new AbortController(); let timer;
+  try {
+    const timeout = new Promise((_, reject) => {
+      timer = setTimeout(() => { controller.abort(); reject(new Error("detail timeout")); }, CATALOG_TIMEOUT_MS);
+    });
+    const request = (async () => {
+      const res = await fetch(url, {credentials: "omit", signal: controller.signal});
+      if (!res.ok) throw new Error("detail HTTP failure");
+      return await res.json();
+    })();
+    return await Promise.race([request, timeout]);
+  } finally { clearTimeout(timer); }
+}
+
 // Per-shop detail: points + the tracked clickthrough URL. Cached in storage.
 async function getDetail(id, country) {
   const locale = COUNTRY_LOCALE[country] || COUNTRY_LOCALE.SE;
@@ -123,11 +177,7 @@ async function getDetail(id, country) {
   } catch (_) {}
 
   try {
-    const res = await fetch(`${API_BASE}/${locale}/shops/${encodeURIComponent(id)}`, {
-      credentials: "omit",
-    });
-    if (!res.ok) throw new Error("HTTP " + res.status);
-    const json = await res.json();
+    const json = await fetchDetailJSON(`${API_BASE}/${locale}/shops/${encodeURIComponent(id)}`);
     const d = json && json.data;
     if (!d) return null;
     const v = {
@@ -146,7 +196,7 @@ async function getDetail(id, country) {
 
 // ---- Message handlers ----
 function refreshAll() {
-  refresh();
+  refresh(false);
   checkAdblock();
 }
 browser.runtime.onInstalled.addListener(refreshAll);
@@ -161,7 +211,8 @@ browser.alarms.get("bonusradar-refresh").then((existing) => {
   }
 });
 browser.alarms.onAlarm.addListener((a) => {
-  if (a.name === "bonusradar-refresh") refreshAll();
+  if (a.name === "bonusradar-refresh") { refresh(true); checkAdblock(); }
+  if (a.name === "bonusradar-retry") refresh(false);
 });
 
 async function handleMessage(msg) {
