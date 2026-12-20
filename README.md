@@ -22,7 +22,9 @@ more than one market keeps a separate entry per market, since the shop id,
 points rate and tracked clickthrough link are market-specific. Each validated
 market snapshot keeps its own last-success timestamp. Failed markets retain
 last-known data, are marked stale and retry with capped backoff; another
-market's successful refresh does not make them fresh. Catalog requests time out.
+market's successful refresh does not make them fresh. The userscript writes
+successful snapshots and failure metadata under separate per-market keys;
+legacy merged caches are read-only fallbacks. Catalog requests time out.
 The popup shows unavailable or stale catalogs, and the widget identifies the
 market it used when falling back to another market. A fresh install with no
 catalog can still flag the hardcoded Amazon partner. Open extension tabs are

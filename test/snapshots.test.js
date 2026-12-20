@@ -5,6 +5,10 @@ const vm = require('node:vm');
 const path = require('node:path');
 const root = path.join(__dirname, '..');
 const source = p => fs.readFileSync(path.join(root,p), 'utf8');
+// Expose the production read function only inside this offline VM fixture.
+const userSource = () => source('userscript/bonusradar.user.js').replace(
+  '  registerCountryMenu();', '  globalThis.__readCatalog = readCatalog;\n  registerCountryMenu();'
+);
 const tick = () => new Promise(resolve => setImmediate(resolve));
 function event() { return { addListener(fn) { this.fn = fn; } }; }
 function store(data) { return {
@@ -143,20 +147,52 @@ async function userscriptPartialTest() {
     console:{log(){},warn(){}},GM:{getValue:async(k,d)=>data[k]??d,setValue:async(k,v)=>{data[k]=v;}},
     fetch:async url=>{const c=url.includes('/sv-SE/')?'SE':url.includes('/nb-NO/')?'NO':'DK'; if(c==='SE')throw Error('offline'); return {ok:true,json:async()=>({[c.toLowerCase()+'.example']:c.toLowerCase()+'-new'})};},
     AbortController,setTimeout:(fn,ms)=>{const t=setTimeout(fn,ms);t.unref();return t;},clearTimeout});
-  vm.runInContext(source('userscript/bonusradar.user.js'),ctx);
+  vm.runInContext(userSource(),ctx);
   for(let i=0;i<60;i++)await tick();
-  assert.equal(data.index['se.example'][0].id,'se-old');
-  assert.equal(data.index['no.example'][0].id,'no-new');
-  assert.equal(data.index['dk.example'][0].id,'dk-new');
-  assert.equal(data.marketSnapshots.SE.fetchedAt,oldTime);
-  assert.equal(data.marketSnapshots.SE.stale,true);
-  assert.ok(data.marketSnapshots.SE.nextRetry>Date.now());
+  const assembled=await ctx.__readCatalog();
+  assert.equal(assembled.index['se.example'][0].id,'se-old');
+  assert.equal(assembled.index['no.example'][0].id,'no-new');
+  assert.equal(assembled.index['dk.example'][0].id,'dk-new');
+  assert.equal(assembled.snapshots.SE.fetchedAt,oldTime);
+  assert.equal(assembled.snapshots.SE.stale,true);
+  assert.ok(assembled.snapshots.SE.nextRetry>Date.now());
+  assert.equal(data['catalog:NO'].index['no.example'][0].id,'no-new');
+  assert.equal(data['catalog:SE'],undefined, 'failure must never write success snapshot');
   assert.match(text(nodes.at(-1)),/SE catalog stale/);
   assert.ok(poll); await poll();
-  data.marketSnapshots.SE={...data.marketSnapshots.SE,stale:false,fetchedAt:Date.now(),nextRetry:0};
+  data['catalog:SE']={index:snapshots.SE.index,count:1,fetchedAt:Date.now()+100};
   await poll(); for(let i=0;i<30;i++)await tick();
   assert.doesNotMatch(text(nodes.at(-1)),/SE catalog stale/);
   console.log('userscript partial-market refresh, stale badge and cross-tab polling passed');
+}
+async function userscriptMigrationTest() {
+  const {document}=dom(); const loc=new URL('https://amazon.se/');
+  const data={
+    index:{'se-old.example':[{id:'se-old',path:'',country:'SE'}], 'no-old.example':[{id:'no-old',path:'',country:'NO'}]},
+    fetchedAt:1000,
+    marketSnapshots:{SE:{index:{'se-old.example':[{id:'se-old',path:'',country:'SE'}]},count:1,fetchedAt:2000,stale:true}},
+    'catalog:SE':{index:{'se-new.example':[{id:'se-new',path:'',country:'SE'}]},count:1,fetchedAt:3000},
+    'catalogFailure:SE':{failedAt:2999,failures:1,nextRetry:9999999999999},
+    'catalogFailure:NO':{failedAt:2500,failures:2,nextRetry:9999999999999},
+    country:'SE',hidden:[],adblockActive:false,adblockCheckedAt:Date.now()
+  };
+  const ctx=vm.createContext({URL,URLSearchParams,document,location:loc,navigator:{language:'sv-SE'},
+    window:{addEventListener(){}},history:{pushState(){},replaceState(){}},requestAnimationFrame:fn=>fn(),
+    console:{log(){},warn(){}},GM:{getValue:async(k,d)=>structuredClone(data[k]??d),setValue:async(k,v)=>{data[k]=structuredClone(v);}},
+    fetch:()=>new Promise(()=>{}),AbortController,setTimeout:(fn,ms)=>{const t=setTimeout(fn,Math.min(ms,2147483647));t.unref();return t;},clearTimeout});
+  vm.runInContext(userSource(),ctx);
+  const result=await ctx.__readCatalog();
+  assert.equal(result.index['se-new.example'][0].id,'se-new');
+  assert.equal(result.index['se-old.example'],undefined,'new per-market snapshot supersedes legacy');
+  assert.equal(result.index['no-old.example'][0].id,'no-old','missing market falls back to legacy index');
+  assert.equal(result.snapshots.NO.fetchedAt,1000);
+  assert.equal(result.snapshots.NO.stale,true);
+  assert.equal(result.snapshots.SE.stale,false,'older failure cannot taint newer success');
+  data['catalogFailure:SE'].failedAt=3001;
+  const after=await ctx.__readCatalog();
+  assert.equal(after.snapshots.SE.stale,true,'newer failure marks the success stale without replacing it');
+  assert.equal(after.index['se-new.example'][0].id,'se-new');
+  console.log('userscript per-market legacy migration and failure ordering passed');
 }
 async function popupTest() {
   const select={value:'',addEventListener(){}};
@@ -176,31 +212,52 @@ async function popupTest() {
   console.log('popup reports missing and stale catalogs passed');
 }
 
-async function userscriptConcurrentTest() {
+async function userscriptSimultaneousCommitTest(order, mode) {
   const old=Date.now()-90000000; const snapshots={}; const index={};
   for(const c of ['SE','NO','DK']) {const host=c.toLowerCase()+'.example', idx={[host]:[{id:c+'-old',path:'',country:c}]};
     Object.assign(index,idx); snapshots[c]={index:idx,count:1,fetchedAt:old,stale:false,failures:0,nextRetry:0};}
   const data={index,marketSnapshots:snapshots,country:'SE',hidden:[],adblockActive:false,adblockCheckedAt:Date.now()};
-  const pending=[[],[]];
+  const before=JSON.stringify(data.marketSnapshots), writes=[], contexts=[], pending=[[],[]], queued=[];
   for(const n of [0,1]) {
     const {document}=dom(); const loc=new URL('https://amazon.se/');
+    const GM={getValue:async(k,d)=>structuredClone(data[k]??d),setValue:async(k,v)=>{
+      writes.push(k);
+      if(mode==='simultaneous' && (k==='catalog:SE' || k==='catalog:NO')) {
+        await new Promise(resolve=>queued.push({key:k,resolve}));
+      }
+      data[k]=structuredClone(v);
+    }};
     const ctx=vm.createContext({URL,URLSearchParams,document,location:loc,navigator:{language:'sv-SE'},
       window:{addEventListener(){}},history:{pushState(){},replaceState(){}},requestAnimationFrame:fn=>fn(),
-      console:{log(){},warn(){}},GM:{getValue:async(k,d)=>structuredClone(data[k]??d),setValue:async(k,v)=>{data[k]=structuredClone(v);}},
-      fetch:url=>new Promise((resolve,reject)=>pending[n].push({url,resolve,reject})),
+      console:{log(){},warn(){}},GM,fetch:url=>new Promise((resolve,reject)=>pending[n].push({url,resolve,reject})),
       AbortController,setTimeout:(fn,ms)=>{const t=setTimeout(fn,ms);t.unref();return t;},clearTimeout});
-    vm.runInContext(source('userscript/bonusradar.user.js'),ctx);
+    contexts.push(ctx); vm.runInContext(userSource(),ctx);
   }
-  for(let i=0;i<30;i++)await tick();
+  for(let i=0;i<60;i++)await tick();
   assert.equal(pending[0].length,3); assert.equal(pending[1].length,3);
   function settle(group,success) {for(const req of pending[group]) {const c=req.url.includes('/sv-SE/')?'SE':req.url.includes('/nb-NO/')?'NO':'DK';
     if(c===success)req.resolve({ok:true,json:async()=>({[c.toLowerCase()+'.example']:c+'-new'})}); else req.reject(Error('offline'));}}
-  settle(0,'SE'); for(let i=0;i<30;i++)await tick();
-  settle(1,'NO'); for(let i=0;i<30;i++)await tick();
-  assert.equal(data.index['se.example'][0].id,'SE-new','concurrent failed SE must not erase a newer success');
-  assert.equal(data.index['no.example'][0].id,'NO-new');
-  console.log('userscript concurrent refresh retains independent successes passed');
+  const groups={SE:0,NO:1};
+  if(mode==='simultaneous') {
+    settle(0,'SE'); settle(1,'NO'); for(let i=0;i<60;i++)await tick();
+    assert.deepEqual(queued.map(q=>q.key).sort(),['catalog:NO','catalog:SE']);
+    for(const c of order) {queued.find(q=>q.key==='catalog:'+c).resolve(); for(let i=0;i<10;i++)await tick();}
+  } else {
+    for(const c of order) {settle(groups[c],c); for(let i=0;i<60;i++)await tick();}
+  }
+  for(let i=0;i<80;i++)await tick();
+  for(const ctx of contexts) {
+    const assembled=await ctx.__readCatalog();
+    assert.equal(assembled.index['se.example'][0].id,'SE-new','simultaneous commits must preserve SE');
+    assert.equal(assembled.index['no.example'][0].id,'NO-new','simultaneous commits must preserve NO');
+    assert.equal(assembled.index['dk.example'][0].id,'DK-old','failed DK must retain legacy snapshot');
+  }
+  assert.equal(data['catalog:SE'].index['se.example'][0].id,'SE-new');
+  assert.equal(data['catalog:NO'].index['no.example'][0].id,'NO-new');
+  assert.equal(JSON.stringify(data.marketSnapshots),before,'legacy aggregate must remain untouched');
+  assert.ok(!writes.includes('marketSnapshots') && !writes.includes('index') && !writes.includes('counts'), 'must never publish aggregate');
+  console.log(`userscript ${mode} refresh ${order.join(' then ')} retains independent successes passed`);
 }
 
-async function main(){await backgroundTest();await timeoutTest();await offlineFirstInstall('extension');await offlineFirstInstall('userscript');await extensionNotificationTest();await userscriptPartialTest();await userscriptConcurrentTest();await popupTest();}
+async function main(){await backgroundTest();await timeoutTest();await offlineFirstInstall('extension');await offlineFirstInstall('userscript');await extensionNotificationTest();await userscriptPartialTest();await userscriptMigrationTest();await userscriptSimultaneousCommitTest(["SE","NO"],"sequential");await userscriptSimultaneousCommitTest(["NO","SE"],"sequential");await userscriptSimultaneousCommitTest(["SE","NO"],"simultaneous");await userscriptSimultaneousCommitTest(["NO","SE"],"simultaneous");await popupTest();}
 main().catch(e=>{console.error(e);process.exitCode=1;});

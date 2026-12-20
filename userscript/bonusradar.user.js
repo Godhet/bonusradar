@@ -243,50 +243,65 @@
     } catch (_) { return null; } finally { clearTimeout(timer); }
   }
   function migrateSnapshots(index, fetchedAt, current) {
-    if (current) return current;
-    const snapshots = {};
+    const snapshots = {...(current || {})};
+    const existing = new Set(Object.keys(snapshots));
     for (const [domain, entries] of Object.entries(index || {})) {
       if (!Array.isArray(entries)) continue;
       for (const entry of entries) {
-        if (!COUNTRY_LOCALE[entry.country]) continue;
+        if (!COUNTRY_LOCALE[entry.country] || existing.has(entry.country)) continue;
         const snap = snapshots[entry.country] ||= {index:{},count:0,fetchedAt:fetchedAt || 0,stale:true,failures:0,nextRetry:0};
         (snap.index[domain] ||= []).push(entry); snap.count++;
       }
     }
     return snapshots;
   }
+  // Read each market independently. Legacy caches are read-only fallbacks;
+  // never publish a merged read-modify-write object across userscript tabs.
+  async function readCatalog() {
+    const legacy = migrateSnapshots(await storeGet("index", null),
+      await storeGet("fetchedAt", 0), await storeGet("marketSnapshots", null));
+    const countries = Object.keys(COUNTRY_LOCALE);
+    const markets = await Promise.all(countries.map(async country => {
+      const saved = await storeGet(`catalog:${country}`, null);
+      const base = saved || legacy[country] || null;
+      const failure = await storeGet(`catalogFailure:${country}`, null);
+      if (!base && !failure) return;
+      const failureApplies = !!failure && (!base || failure.failedAt >= (base.fetchedAt || 0));
+      return {
+        index: base && base.index || {},
+        count: base && base.count || 0,
+        fetchedAt: base && base.fetchedAt || 0,
+        stale: !base || failureApplies || (!saved && !!base.stale),
+        failures: failureApplies ? failure.failures : 0,
+        nextRetry: failureApplies ? failure.nextRetry : 0,
+      };
+    }));
+    const snapshots = Object.fromEntries(countries.flatMap((country, i) => markets[i] ? [[country, markets[i]]] : []));
+    const usable = Object.values(snapshots).some(s => s.fetchedAt || Object.keys(s.index).length);
+    return {snapshots, index: usable ? mergeIndices(...Object.values(snapshots).map(s => s.index)) : null};
+  }
   let refreshInFlight = null;
   let retryTimer = null;
   async function refreshCatalog() {
     if (refreshInFlight) return refreshInFlight;
     refreshInFlight = (async () => {
-      const previousIndex = await storeGet("index", null);
-      const previousAt = await storeGet("fetchedAt", 0);
-      const snapshots = migrateSnapshots(previousIndex, previousAt, await storeGet("marketSnapshots", null));
+      const {snapshots} = await readCatalog();
       const now = Date.now(); let attempted = false;
-      const startedWith = Object.fromEntries(Object.keys(COUNTRY_LOCALE).map(c => [c, snapshots[c] && snapshots[c].fetchedAt || 0]));
       await Promise.all(Object.keys(COUNTRY_LOCALE).map(async country => {
         const old = snapshots[country] || {index:{},count:0,fetchedAt:0,stale:true,failures:0,nextRetry:0};
         if ((old.nextRetry && old.nextRetry > now) || (!old.stale && now - old.fetchedAt < INDEX_TTL_MS)) return;
         attempted = true;
         const map = await fetchShopList(COUNTRY_LOCALE[country]);
-        if (map) snapshots[country] = {index:buildIndex(map,country),count:Object.keys(map).length,fetchedAt:Date.now(),stale:false,failures:0,nextRetry:0};
-        else { const failures=(old.failures || 0)+1; snapshots[country]={...old,stale:true,failures,nextRetry:Date.now()+Math.min(RETRY_MAX_MS,RETRY_BASE_MS * 2 ** Math.min(failures-1,10))}; }
-      }));
-      if (attempted) {
-        // Another userscript tab may have finished while our requests were in
-        // flight. Preserve any newer successful snapshot before publishing.
-        const latest = await storeGet("marketSnapshots", null);
-        if (latest) for (const country of Object.keys(COUNTRY_LOCALE)) {
-          const other = latest[country], own = snapshots[country];
-          if (other && other.fetchedAt > startedWith[country] &&
-              (!own || other.fetchedAt > own.fetchedAt || (own.stale && other.fetchedAt >= own.fetchedAt))) snapshots[country] = other;
+        if (map) {
+          await storeSet(`catalog:${country}`, {index:buildIndex(map,country),count:Object.keys(map).length,fetchedAt:Date.now()});
+        } else {
+          const failures=(old.failures || 0)+1;
+          const failedAt = Date.now();
+          await storeSet(`catalogFailure:${country}`, {failedAt,failures,nextRetry:failedAt+Math.min(RETRY_MAX_MS,RETRY_BASE_MS * 2 ** Math.min(failures-1,10))});
         }
-        await storeSet("marketSnapshots", snapshots);
-        await storeSet("index", mergeIndices(...Object.values(snapshots).map(s=>s.index)));
-        await storeSet("counts", Object.fromEntries(Object.entries(snapshots).map(([c,s])=>[c,s.count])));
-      }
-      const retries=Object.values(snapshots).filter(s=>s.stale && s.nextRetry).map(s=>s.nextRetry);
+      }));
+      const current = await readCatalog();
+      const retries=Object.values(current.snapshots).filter(s=>s.stale && s.nextRetry).map(s=>s.nextRetry);
       if (retryTimer) clearTimeout(retryTimer);
       if (retries.length) retryTimer=setTimeout(()=>{retryTimer=null;refreshCatalog();}, Math.max(1000,Math.min(...retries)-Date.now()));
       return attempted;
@@ -294,9 +309,9 @@
     try { const changed=await refreshInFlight; if(changed) checkAndRender(); } finally { refreshInFlight=null; }
   }
   async function ensureIndex() {
-    const index = await storeGet("index", null);
+    const catalog = await readCatalog();
     refreshCatalog().catch(()=>{});
-    return index;
+    return catalog;
   }
 
   async function fetchDetailJSON(url) {
@@ -464,7 +479,8 @@
       chipEl = null;
     }
 
-    const index = await ensureIndex();
+    const catalog = await ensureIndex();
+    const index = catalog.index;
     const host = normalizeHost(location.hostname);
     const hidden = (await storeGet("hidden", [])) || [];
     if (host && hidden.includes(host)) return;
@@ -517,9 +533,8 @@
         : `Partner available — no current SAS arrival evidence`;
     Object.assign(statusEl.style, { color: "#fff", fontWeight: "600" });
     chip.append(statusEl);
-    const snapshots = await storeGet("marketSnapshots", null);
     const market = hit && hit.country;
-    const snapshot = snapshots && snapshots[market || country];
+    const snapshot = catalog.snapshots[market || country];
     const catalogNote = document.createElement("span");
     catalogNote.textContent = !snapshot || !snapshot.fetchedAt ? `Catalog ${market || country}: unavailable`
       : `${market !== country && market ? `Using ${market} catalog; ` : ""}${snapshot.stale || Date.now() - snapshot.fetchedAt >= INDEX_TTL_MS ? `${market || country} catalog stale` : `${market || country} catalog`}`;
@@ -604,9 +619,9 @@
   // the local cache only (no network) so another tab's completed refresh is
   // reflected on this page as well.
   let observedCatalog;
-  storeGet("marketSnapshots", null).then(value => { observedCatalog = JSON.stringify(value); });
+  readCatalog().then(value => { observedCatalog = JSON.stringify(value); });
   if (typeof setInterval === "function") setInterval(async () => {
-    const current = JSON.stringify(await storeGet("marketSnapshots", null));
+    const current = JSON.stringify(await readCatalog());
     if (observedCatalog !== undefined && current !== observedCatalog) checkAndRender();
     observedCatalog = current;
   }, 30000);
