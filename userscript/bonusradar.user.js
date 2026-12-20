@@ -148,8 +148,10 @@
     return null;
   }
 
-  // SAS's Amazon Associates tag (sasonlinesh…) proves you arrived via SAS.
-  function cameViaSasAmazonTag(search) {
+  // SAS's Amazon Associates tag is a SAS-specific arrival hint on amazon.se.
+  function cameViaSasAmazonTag(host, search) {
+    const h = normalizeHost(host);
+    if (!h || (h !== "amazon.se" && !h.endsWith(".amazon.se"))) return false;
     try {
       const tag = (new URLSearchParams(search || "").get("tag") || "").toLowerCase();
       return tag.startsWith("sasonlinesh");
@@ -313,32 +315,31 @@
     return adblockActive;
   }
 
-  // ---- Portal-tracking detection (identical to content.js) ----
+  // ---- Arrival evidence ----
 
-  function cameFromPortal() {
+  // Only SAS-specific evidence supports an arrival indication. It never proves
+  // that a cookie persisted or that a purchase will earn points.
+  function arrivalStatus(host, search, referrer) {
     try {
-      return document.referrer.includes("loyaltykey.com");
-    } catch { return false; }
-  }
-
-  function cameViaAffiliateLink() {
-    try {
-      const raw = new URLSearchParams(location.search);
+      if (referrer) try {
+        const ref = new URL(referrer);
+        if (["https:", "http:"].includes(ref.protocol) &&
+            ["onlineshopping.flysas.com", "onlineshopping.loyaltykey.com"].includes(ref.hostname.toLowerCase())) {
+          return "sas";
+        }
+      } catch {}
+      if (cameViaSasAmazonTag(host, search)) return "sas";
       const params = new Map();
-      for (const [k, v] of raw) params.set(k.toLowerCase(), v);
-      const get = (k) => params.get(k) || "";
-
-      const campaign = get("utm_campaign").toLowerCase();
-      if (campaign.includes("flysas") || campaign.includes("onlineshopping")) return true;
-
-      const source = get("utm_source").toLowerCase();
-      const hasAffiliateUtm =
-        get("utm_medium").toLowerCase().includes("affiliate") ||
-        ["tradedoubler", "awin", "adtraction", "partnerads", "adservice"].includes(source);
-      const hasClickId =
-        params.has("tduid") || params.has("affid") || params.has("awc") || params.has("at_gd");
-      return hasAffiliateUtm && hasClickId;
-    } catch { return false; }
+      for (const [k, v] of new URLSearchParams(search)) params.set(k.toLowerCase(), v.toLowerCase());
+      const campaign = (params.get("utm_campaign") || "").trim();
+      if (/^onlineshopping\.flysas(?:\.com)?(?:\s*\((?:se|no|dk)\))?$/.test(campaign)) return "sas";
+      const source = params.get("utm_source") || "";
+      const medium = params.get("utm_medium") || "";
+      const affiliate = medium.includes("affiliate") ||
+        ["tradedoubler", "awin", "adtraction", "partnerads", "adservice"].includes(source) ||
+        ["tduid", "affid", "awc", "at_gd"].some(key => params.has(key));
+      return affiliate ? "unknown" : "available";
+    } catch { return "available"; }
   }
 
   // ---- Country selection ----
@@ -381,8 +382,12 @@
   // ---- Widget rendering: full-width top banner ----
 
   let chipEl = null;
+  const landingUrl = location.href;
+  let renderGeneration = 0;
 
   async function checkAndRender() {
+    const generation = ++renderGeneration;
+    const pageUrl = location.href;
     const currentHost = normalizeHost(location.hostname);
     if (!currentHost) return;
 
@@ -409,19 +414,14 @@
     const extra = hit ? null : matchExtraPartner(location.hostname);
     if (!hit && !extra) return;
 
-    // Only trust what's verifiable on this exact page load: a referrer from the
-    // portal, affiliate tracking params, or SAS's Amazon tag. No persistence
-    // across page loads — we have no way to confirm an affiliate cookie is
-    // actually still set, so claiming "still tracked" later would be a guess.
-    const isTracked =
-      cameFromPortal() ||
-      cameViaAffiliateLink() ||
-      cameViaSasAmazonTag(location.search);
+    const status = arrivalStatus(location.hostname, location.search,
+      pageUrl === landingUrl ? document.referrer : "");
+    const isSasArrival = status === "sas";
 
     // Enrichment (points + tracked URL) only exists for API shops; extra
     // partners aren't in the API, so no detail and no points.
     const detail = hit ? await getDetail(hit.id, hit.country) : null;
-    const adblockActive = isTracked ? false : await ensureAdblockStatus();
+    const adblockActive = isSasArrival ? false : await ensureAdblockStatus();
 
     const name = (detail && detail.name) || (extra && extra.name) || (hit && hit.domain);
     const points =
@@ -435,8 +435,8 @@
     const rawUrl = (detail && detail.url) || (extra && extra.url) || "";
     const href = /^https:\/\//i.test(rawUrl) ? rawUrl : PORTAL_HOME;
 
-    const bgColor = isTracked ? "#136e2b" : "#2f6fed";
-    const borderColor = isTracked ? "#1e9e3d" : "#6ea1f7";
+    const bgColor = isSasArrival ? "#136e2b" : status === "unknown" ? "#805600" : "#2f6fed";
+    const borderColor = isSasArrival ? "#1e9e3d" : status === "unknown" ? "#d5a12b" : "#6ea1f7";
 
     const chip = document.createElement("div");
     chip.id = "bonusradar-chip";
@@ -448,30 +448,27 @@
       boxShadow: "0 2px 12px rgba(0,0,0,.3)", borderBottom: `1px solid ${borderColor}`,
     });
 
-    if (isTracked) {
-      const statusEl = document.createElement("span");
-      statusEl.textContent = `✅ ${name}${points ? ` · ${points}` : ""} — EuroBonus tracking active!`;
-      Object.assign(statusEl.style, { color: "#fff", fontWeight: "600" });
-      chip.append(statusEl);
-    } else {
-      const link = document.createElement("a");
-      link.href = href;
-      link.target = "_blank";
-      link.rel = "noopener noreferrer";
-      link.textContent = `★ ${name}${points ? ` · ${points}` : ""} — shop via EuroBonus portal`;
-      Object.assign(link.style, { color: "#fff", textDecoration: "none", fontWeight: "600" });
-      chip.append(link);
-
-      if (adblockActive) {
-        const warn = document.createElement("span");
-        warn.textContent = "⚠️";
-        warn.title =
-          "Ad blocker detected that may block bonus tracking. If the badge " +
-          "doesn't turn green after shopping, try allowing this site in your " +
-          "ad blocker / content blocker.";
-        Object.assign(warn.style, { cursor: "help", fontSize: "12px" });
-        chip.append(warn);
-      }
+    const statusEl = document.createElement("span");
+    statusEl.textContent = status === "sas"
+      ? `SAS arrival detected — points not guaranteed`
+      : status === "unknown"
+        ? `Affiliate source unknown — SAS not confirmed`
+        : `Partner available — no current SAS arrival evidence`;
+    Object.assign(statusEl.style, { color: "#fff", fontWeight: "600" });
+    chip.append(statusEl);
+    const link = document.createElement("a");
+    link.href = href;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = `${name}${points ? ` · ${points}` : ""} — shop via EuroBonus portal`;
+    Object.assign(link.style, { color: "#fff", textDecoration: "underline", fontWeight: "600" });
+    chip.append(link);
+    if (adblockActive) {
+      const warn = document.createElement("span");
+      warn.textContent = "⚠️";
+      warn.title = "An ad blocker may interfere with affiliate tracking; arrival evidence does not guarantee points.";
+      Object.assign(warn.style, { cursor: "help", fontSize: "12px" });
+      chip.append(warn);
     }
 
     // Country control lives on the banner itself since GM_registerMenuCommand
@@ -493,7 +490,7 @@
     close.title = "Hide on this site";
     Object.assign(close.style, {
       position: "absolute", right: "12px", top: "50%", transform: "translateY(-50%)",
-      background: "transparent", color: isTracked ? "#a3e4b6" : "#aab4ee", border: "0",
+      background: "transparent", color: isSasArrival ? "#a3e4b6" : "#aab4ee", border: "0",
       cursor: "pointer", font: "16px system-ui", padding: "4px", lineHeight: "1",
     });
     close.addEventListener("click", async () => {
@@ -506,6 +503,7 @@
     });
     chip.append(close);
 
+    if (generation !== renderGeneration || pageUrl !== location.href) return;
     document.documentElement.appendChild(chip);
     chipEl = chip;
   }

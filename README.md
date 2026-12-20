@@ -32,14 +32,20 @@ Click the toolbar icon to override it — useful if a shop is a partner in more
 than one market and you want the widget to use the tracked link for the
 market you're actually a EuroBonus member in.
 
-The widget has two states. **Blue** (with a "shop via EuroBonus portal" link)
-means you're on a partner site but not in a tracked session. **Green**
-("EuroBonus tracking active!") means you arrived via the portal and points
-will actually track — detected from the affiliate params SAS leaves on the
-landing URL (`utm_campaign` naming the flysas portal, a network click-id like
-`tduid`/`awc`/`at_gd` alongside an affiliate `utm_medium`, or SAS's Amazon
-Associates tag `tag=sasonlinesh…`), with `document.referrer` as a
-supplementary hint.
+The widget reports three kinds of **current-page evidence**, always with a
+portal link:
+
+- **Partner available**: no SAS arrival evidence on this page. This is not
+  proof that tracking was lost.
+- **Affiliate source unknown**: generic affiliate parameters were found, but
+  they do not identify SAS.
+- **SAS arrival detected**: the referrer is an exact known SAS portal host,
+  the campaign matches a known SAS Onlineshopping campaign, or an SAS Amazon
+  tag appears on `amazon.se`. This indicates arrival only: it does **not**
+  establish that tracking persisted or guarantee points.
+
+Evidence is not carried forward to a plain next page, and there is no tracking
+timer. A missing referrer or URL parameter does not prove a cookie is absent.
 
 ### Partners not in the API (Amazon)
 

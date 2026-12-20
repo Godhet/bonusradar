@@ -61,8 +61,11 @@ assert.strictEqual(matchExtraPartner("amazon.de"), null); // only amazon.se conf
 assert.strictEqual(matchExtraPartner("notamazon.com"), null);
 
 // SAS Amazon Associates tag detection (the green-state signal for Amazon)
-assert.strictEqual(cameViaSasAmazonTag("?tag=sasonlinesh0f-21&ascsubtag=x"), true);
-assert.strictEqual(cameViaSasAmazonTag("?tag=someoneelse-21"), false);
-assert.strictEqual(cameViaSasAmazonTag(""), false);
+assert.strictEqual(cameViaSasAmazonTag("amazon.se", "?tag=sasonlinesh0f-21&ascsubtag=x"), true);
+assert.strictEqual(cameViaSasAmazonTag("amazon.se", "?tag=someoneelse-21"), false);
+assert.strictEqual(cameViaSasAmazonTag("amazon.se", ""), false);
+
+assert.strictEqual(cameViaSasAmazonTag("shop.example", "?tag=sasonlinesh0f-21"), false);
+assert.strictEqual(cameViaSasAmazonTag("amazon.se.evil.example", "?tag=sasonlinesh0f-21"), false);
 
 console.log("All matcher tests passed ✓");
